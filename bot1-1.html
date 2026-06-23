@@ -1,0 +1,1451 @@
+<!DOCTYPE html>
+<html lang="bg">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>bot1 - Crypto Trading Bot (Live Binance)</title>
+<style>
+  html,body{margin:0;padding:0;background:#060A0E;}
+  #root{min-height:100vh;}
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const {useState, useEffect, useRef, useCallback} = React;
+
+
+
+const C = {
+  bg:"#060A0E", panel:"#0C1118", panel2:"#111A24", border:"#1A2535",
+  green:"#00E676", red:"#FF1744", amber:"#FFD600",
+  blue:"#448AFF", purple:"#E040FB", cyan:"#00E5FF",
+  teal:"#00BCD4", muted:"#546E7A", dim:"#2D3F50", text:"#ECEFF1", orange:"#FF8C00",
+};
+
+// ---- Math ----
+const ema = (d,p) => {
+  const k=2/(p+1);
+  return d.reduce((a,v,i)=>{ a.push(i===0?v:v*k+a[i-1]*(1-k)); return a; },[]);
+};
+const sma = (d,p) => d.map((_,i)=>{
+  const s=d.slice(Math.max(0,i-p+1),i+1);
+  return s.reduce((a,b)=>a+b,0)/s.length;
+});
+const stdv = (d,p) => {
+  const s=d.slice(-p), m=s.reduce((a,b)=>a+b,0)/s.length;
+  return Math.sqrt(s.reduce((a,b)=>a+(b-m)**2,0)/s.length)||0.0001;
+};
+const rsiOf = (d,p=14) => {
+  if(d.length<p+1) return 50;
+  let g=0,l=0;
+  for(let i=1;i<=p;i++){ const x=d[i]-d[i-1]; x>0?g+=x:l-=x; }
+  let ag=g/p,al=l/p;
+  for(let i=p+1;i<d.length;i++){
+    const x=d[i]-d[i-1];
+    ag=(ag*(p-1)+Math.max(x,0))/p; al=(al*(p-1)+Math.max(-x,0))/p;
+  }
+  return al===0?100:100-100/(1+ag/al);
+};
+const atrArr = (hi,lo,cl,p=14) => {
+  const tr=cl.map((_,i)=>i===0?hi[i]-lo[i]:
+    Math.max(hi[i]-lo[i],Math.abs(hi[i]-cl[i-1]),Math.abs(lo[i]-cl[i-1])));
+  return sma(tr,p);
+};
+
+// ---- EMA Stack ----
+function calcEMA(cl) {
+  if(cl.length<55) return null;
+  const e21=ema(cl,21), e55=ema(cl,55);
+  const e200=cl.length>=200?ema(cl,200):null;
+  const L=cl.length-1;
+  return {
+    e21:e21[L], e55:e55[L], e200:e200?e200[L]:null,
+    bullStack: e21[L]>e55[L],
+    bearStack: e21[L]<e55[L],
+    aboveE200: e200?cl[L]>e200[L]:null,
+    belowE200: e200?cl[L]<e200[L]:null,
+    slope21: (e21[L]-e21[L-3])/e21[L]*100,
+    e21s: e21.slice(-50),
+  };
+}
+
+// ---- SuperTrend ----
+function calcST(hi,lo,cl,p=10,m=3) {
+  if(cl.length<p+5) return null;
+  const atr=atrArr(hi,lo,cl,p);
+  const hl2=cl.map((_,i)=>(hi[i]+lo[i])/2);
+  const rU=hl2.map((v,i)=>v+m*atr[i]);
+  const rL=hl2.map((v,i)=>v-m*atr[i]);
+  const fU=[...rU], fL=[...rL];
+  for(let i=1;i<cl.length;i++){
+    fU[i]=fU[i]<fU[i-1]||cl[i-1]>fU[i-1]?fU[i]:fU[i-1];
+    fL[i]=fL[i]>fL[i-1]||cl[i-1]<fL[i-1]?fL[i]:fL[i-1];
+  }
+  const dirs=new Array(cl.length).fill(1);
+  for(let i=p;i<cl.length;i++){
+    dirs[i]=dirs[i-1]===1?(cl[i]<fL[i]?-1:1):(cl[i]>fU[i]?1:-1);
+  }
+  const L=cl.length-1;
+  return {
+    bull:dirs[L]===1, bear:dirs[L]===-1,
+    flipUp:  dirs[L]===1&&dirs[L-1]===-1,
+    flipDown:dirs[L]===-1&&dirs[L-1]===1,
+  };
+}
+
+// ---- WaveTrend [LazyBear] ----
+function calcWT(cl,n1=10,n2=21) {
+  if(cl.length<n2+10) return null;
+  const esa=ema(cl,n1);
+  const d=cl.map((c,i)=>Math.abs(c-esa[i]));
+  const de=ema(d,n1);
+  const ci=cl.map((c,i)=>(c-esa[i])/(0.015*(de[i]||1e-9)));
+  const wt1=ema(ci,n2), wt2=sma(wt1,4);
+  const L=wt1.length-1;
+  const freshBull=wt1[L]>wt2[L]&&wt1[L-1]<=wt2[L-1];
+  const freshBear=wt1[L]<wt2[L]&&wt1[L-1]>=wt2[L-1];
+  const recBull=freshBull
+    ||(wt1[L-1]>wt2[L-1]&&wt1[L-2]<=wt2[L-2])
+    ||(wt1[L-2]>wt2[L-2]&&wt1[L-3]<=wt2[L-3])
+    ||(wt1[L-3]>wt2[L-3]&&wt1[L-4]<=wt2[L-4]);
+  const recBear=freshBear
+    ||(wt1[L-1]<wt2[L-1]&&wt1[L-2]>=wt2[L-2])
+    ||(wt1[L-2]<wt2[L-2]&&wt1[L-3]>=wt2[L-3])
+    ||(wt1[L-3]<wt2[L-3]&&wt1[L-4]>=wt2[L-4]);
+  return {
+    wt1:wt1[L], wt2:wt2[L],
+    freshBull, freshBear, recBull, recBear,
+    bullMom:wt1[L]>wt2[L], bearMom:wt1[L]<wt2[L],
+    os:wt1[L]<-53, os2:wt1[L]<-75,
+    ob:wt1[L]>53,  ob2:wt1[L]>75,
+    goldBull:recBull&&wt1[L]<-40,
+    goldBear:recBear&&wt1[L]>40,
+    wt1s:wt1.slice(-50),
+  };
+}
+
+// ---- RSI ----
+function calcRSI(cl) {
+  const r14=rsiOf(cl,14);
+  const rPrev=cl.length>20?rsiOf(cl.slice(0,-3),14):r14;
+  return {
+    r14,
+    rising:r14>rPrev, falling:r14<rPrev,
+    os:r14<35, ob:r14>65,
+    deepOs:r14<25, deepOb:r14>75,
+    okLong:r14>=35&&r14<=68,
+    okShort:r14<=65&&r14>=32,
+  };
+}
+
+// ---- ATR ----
+function calcATR(hi,lo,cl,p=14) {
+  if(cl.length<p+2) return null;
+  const a=atrArr(hi,lo,cl,p);
+  const v=a[a.length-1];
+  return { atr:v, pct:(v/cl[cl.length-1])*100, atrS:a.slice(-50) };
+}
+
+// ---- Bollinger Bands ----
+function calcBB(cl,p=20) {
+  if(cl.length<p+2) return null;
+  const basis=sma(cl,p);
+  const L=cl.length-1;
+  const dev=stdv(cl,p);
+  const upper=basis[L]+2*dev, lower=basis[L]-2*dev;
+  const bw=(upper-lower)/basis[L]*100;
+  const pctB=(cl[L]-lower)/(upper-lower||1);
+  return {
+    upper,lower,mid:basis[L],bw,pctB,
+    nearLower:pctB<0.25, nearUpper:pctB>0.75,
+    atLower:pctB<0.1,    atUpper:pctB>0.9,
+    squeezed:bw<1.0,
+  };
+}
+
+// ---- Squeeze Momentum ----
+function calcSQZ(hi,lo,cl,len=20) {
+  if(cl.length<len+8) return null;
+  const basis=sma(cl,len);
+  const dev=cl.map((_,i)=>stdv(cl.slice(0,i+1),Math.min(i+1,len)));
+  const bbU=basis.map((b,i)=>b+2*dev[i]);
+  const bbL=basis.map((b,i)=>b-2*dev[i]);
+  const atr=atrArr(hi,lo,cl,len);
+  const kcM=sma(cl,len);
+  const kcU=kcM.map((m,i)=>m+1.5*atr[i]);
+  const kcL=kcM.map((m,i)=>m-1.5*atr[i]);
+  const L=cl.length-1;
+  const sqzOn=bbU[L]<kcU[L]&&bbL[L]>kcL[L];
+  const sqzOff=!sqzOn&&(bbU[L-1]<kcU[L-1]);
+  const mom=cl.map((c,i)=>{
+    if(i<len-1) return 0;
+    const hh=Math.max(...hi.slice(Math.max(0,i-len+1),i+1));
+    const ll=Math.min(...lo.slice(Math.max(0,i-len+1),i+1));
+    return c-(hh+ll+kcM[i]*2)/4;
+  });
+  const mE=ema(mom,3);
+  return {
+    sqzOn,sqzOff,
+    mom:mE[L], rising:mE[L]>mE[L-1],
+    bullFire:sqzOff&&mE[L]>0,
+    bearFire:sqzOff&&mE[L]<0,
+    momS:mE.slice(-50),
+  };
+}
+
+// ---- Market Cipher B ----
+function calcMCB(hi,lo,cl) {
+  const wt=calcWT(cl), sqz=calcSQZ(hi,lo,cl);
+  if(!wt||!sqz) return null;
+  const hlc3=cl.map((c,i)=>(hi[i]+lo[i]+c)/3);
+  const mfi=(rsiOf(hlc3,14)-50)/50;
+  const L=cl.length-1;
+  const priceUp=cl[L]>cl[Math.max(0,L-6)];
+  const wS=wt.wt1s, wN=wS.length;
+  const bullDiv=!priceUp&&wN>=8&&wt.wt1>(wS[wN-7]??wt.wt1)&&wt.wt1<-45;
+  const bearDiv=priceUp&&wN>=8&&wt.wt1<(wS[wN-7]??wt.wt1)&&wt.wt1>45;
+  return {
+    ...wt,
+    sqzOn:sqz.sqzOn, sqzOff:sqz.sqzOff,
+    mom:sqz.mom, rising:sqz.rising,
+    bullFire:sqz.bullFire, bearFire:sqz.bearFire,
+    mfi, bullDiv, bearDiv, momS:sqz.momS,
+  };
+}
+
+// ---- VWAP ----
+function calcVWAP(hi,lo,cl) {
+  if(cl.length<20) return null;
+  const n=Math.min(cl.length,80);
+  const hs=hi.slice(-n),ls=lo.slice(-n),cs=cl.slice(-n);
+  let cpv=0,cv=0;
+  for(let i=0;i<n;i++){
+    const tp=(hs[i]+ls[i]+cs[i])/3, v=Math.max(hs[i]-ls[i],0.0001);
+    cpv+=tp*v; cv+=v;
+  }
+  const vwap=cpv/cv, price=cs[cs.length-1];
+  return { vwap, bull:price>vwap, bear:price<vwap, pct:((price-vwap)/vwap)*100 };
+}
+
+// ================================================================
+// SIGNAL ENGINE
+// Scoring system - lower threshold so trades actually fire
+// Entry when score >= 5 with at least some trend + momentum
+// ================================================================
+function computeSignal(hi,lo,cl,cfg,openPos,mtfBias) {
+  if(cl.length<60) return {action:null,ls:0,ss:0,reason:"Loading...",gates:null};
+
+  const E=calcEMA(cl);
+  const S=calcST(hi,lo,cl);
+  const W=cfg.waveTrend?calcWT(cl):null;
+  const M=cfg.marketCipherB?calcMCB(hi,lo,cl):null;
+  const R=calcRSI(cl);
+  const A=calcATR(hi,lo,cl);
+  const B=calcBB(cl);
+  const Q=calcSQZ(hi,lo,cl);
+  const V=calcVWAP(hi,lo,cl);
+
+  const meta={E,S,W,M,R,A,B,Q,V};
+
+  if(!E||!S||!R||!A) return {action:null,ls:0,ss:0,reason:"Calc...",meta};
+
+  // Raw price-action trend over the last 10 bars - a robust fallback that
+  // doesn't depend on oscillator state. Strong trends often pin WaveTrend
+  // in overbought/oversold for long stretches; price itself never lies.
+  const L10=cl.length-1;
+  const priceUp10   = cl.length>=11 && cl[L10] > cl[L10-10]*1.003;
+  const priceDown10 = cl.length>=11 && cl[L10] < cl[L10-10]*0.997;
+
+  // ---- EXIT open position ----
+  if(openPos) {
+    const d=openPos.dir;
+    if(d==="LONG"&&S.flipDown)    return {action:"CLOSE",reason:"ST flip down",ls:0,ss:0,meta};
+    if(d==="SHORT"&&S.flipUp)     return {action:"CLOSE",reason:"ST flip up",ls:0,ss:0,meta};
+    if(d==="LONG"&&W?.freshBear&&R.r14>58) return {action:"CLOSE",reason:"WT cross down",ls:0,ss:0,meta};
+    if(d==="SHORT"&&W?.freshBull&&R.r14<42) return {action:"CLOSE",reason:"WT cross up",ls:0,ss:0,meta};
+    // Band-touch / RSI extension only exits if trend has ALSO turned (not just riding a strong move)
+    const trendIntactL = E.bullStack && S.bull;
+    const trendIntactS = E.bearStack && S.bear;
+    if(d==="LONG"&&B?.atUpper&&R.ob&&W?.bearMom&&!trendIntactL)  return {action:"CLOSE",reason:"BB upper exit",ls:0,ss:0,meta};
+    if(d==="SHORT"&&B?.atLower&&R.os&&W?.bullMom&&!trendIntactS) return {action:"CLOSE",reason:"BB lower exit",ls:0,ss:0,meta};
+    if(d==="LONG"&&R.deepOb&&W?.bearMom&&!trendIntactL)  return {action:"CLOSE",reason:"RSI deeply OB",ls:0,ss:0,meta};
+    if(d==="SHORT"&&R.deepOs&&W?.bullMom&&!trendIntactS) return {action:"CLOSE",reason:"RSI deeply OS",ls:0,ss:0,meta};
+    return {action:null,reason:"HOLD "+d,ls:0,ss:0,meta};
+  }
+
+  // ---- SCORING ----
+  let ls=0, ss=0, lR=[], sR=[];
+
+  // Trend (EMA + ST)
+  if(E.bullStack)  { ls+=2.5; lR.push("EMA^"); }
+  else             { ss+=0.5; }
+  if(E.bearStack)  { ss+=2.5; sR.push("EMAv"); }
+  else             { ls+=0.5; }
+  if(E.aboveE200===true)  { ls+=1.5; lR.push("E200^"); }
+  if(E.belowE200===true)  { ss+=1.5; sR.push("E200v"); }
+  if(E.slope21>0.02)  { ls+=0.5; } else if(E.slope21<-0.02) { ss+=0.5; }
+  if(S.bull)     { ls+=2.5; lR.push("ST^"); }
+  if(S.bear)     { ss+=2.5; sR.push("STv"); }
+  if(S.flipUp)   { ls+=2; lR.push("ST-flip^"); }
+  if(S.flipDown) { ss+=2; sR.push("ST-flipv"); }
+  if(V?.bull)    { ls+=1; lR.push("VWAP^"); }
+  if(V?.bear)    { ss+=1; sR.push("VWAPv"); }
+
+  // Multi-timeframe confluence - soft bonus only, never blocks entry
+  if(mtfBias){
+    if(mtfBias.up>0)   { ls+=Math.min(mtfBias.up*0.6,2); lR.push("MTF^x"+mtfBias.up); }
+    if(mtfBias.down>0) { ss+=Math.min(mtfBias.down*0.6,2); sR.push("MTFvx"+mtfBias.down); }
+  }
+
+  // Momentum (WT + MCB + SQZ)
+  if(W) {
+    if(W.goldBull)      { ls+=5; lR.push("WT-Gold^"); }
+    else if(W.freshBull){ ls+=3; lR.push("WT^"); }
+    else if(W.recBull)  { ls+=2; lR.push("WT^~"); }
+    if(W.goldBear)      { ss+=5; sR.push("WT-Goldv"); }
+    else if(W.freshBear){ ss+=3; sR.push("WTv"); }
+    else if(W.recBear)  { ss+=2; sR.push("WTv~"); }
+    // Continuation bonus: WT direction agrees, regardless of OB/OS zone -
+    // a strong trend SHOULD keep WT pinned in OB/OS, that's not a reason to exclude it
+    if(W.bullMom) { ls+=1; }
+    if(W.bearMom) { ss+=1; }
+    if(W.os2) { ls+=1.5; lR.push("VOS"); }
+    if(W.ob2) { ss+=1.5; sR.push("VOB"); }
+  }
+  // Raw price trend confirmation - independent of any oscillator
+  if(priceUp10)   { ls+=2; lR.push("PriceUp10"); }
+  if(priceDown10) { ss+=2; sR.push("PriceDown10"); }
+  if(M) {
+    if(M.bullDiv)  { ls+=2.5; lR.push("BullDiv"); }
+    if(M.bearDiv)  { ss+=2.5; sR.push("BearDiv"); }
+    if(M.bullFire) { ls+=2; lR.push("SQZ-Fire^"); }
+    if(M.bearFire) { ss+=2; sR.push("SQZ-Firev"); }
+    if(M.mfi>0.3)  { ls+=0.5; }
+    if(M.mfi<-0.3) { ss+=0.5; }
+  }
+  if(Q&&!M) {
+    if(Q.bullFire) { ls+=2; lR.push("SQZ^"); }
+    if(Q.bearFire) { ss+=2; sR.push("SQZv"); }
+  }
+
+  // Confirmation (RSI + BB)
+  // Trend confluence count - how many of the 3 trend tools agree (not all-or-nothing)
+  const confL = (E.bullStack?1:0) + (S.bull?1:0) + (W?(W.bullMom?1:0):1);
+  const confS = (E.bearStack?1:0) + (S.bear?1:0) + (W?(W.bearMom?1:0):1);
+  const trendStrongL = confL>=2;   // at least 2 of 3 agree = strong enough
+  const trendStrongS = confS>=2;
+
+  if(trendStrongL) { ls+=2; lR.push("TrendCont^"); }
+  if(trendStrongS) { ss+=2; sR.push("TrendContv"); }
+
+  if(R.okLong&&R.rising)  { ls+=2; lR.push("RSI^"); }
+  else if(trendStrongL&&R.r14>=50) { ls+=1.5; lR.push("RSI-trend^"); }
+  else if(R.r14>50)        { ls+=0.5; }
+  if(R.okShort&&R.falling) { ss+=2; sR.push("RSIv"); }
+  else if(trendStrongS&&R.r14<=50) { ss+=1.5; sR.push("RSI-trendv"); }
+  else if(R.r14<50)        { ss+=0.5; }
+  if(R.deepOs&&W?.bullMom) { ls+=1.5; lR.push("RSI-OS"); }
+  if(R.deepOb&&W?.bearMom) { ss+=1.5; sR.push("RSI-OB"); }
+  if(B?.nearLower&&!B.squeezed) { ls+=1; lR.push("BB-L"); }
+  if(B?.nearUpper&&!B.squeezed) { ss+=1; sR.push("BB-U"); }
+  // Trend riding the band is bullish/bearish continuation, not exhaustion
+  if(trendStrongL&&B?.atUpper) { ls+=1; lR.push("BB-ride^"); }
+  if(trendStrongS&&B?.atLower) { ss+=1; sR.push("BB-ridev"); }
+
+  // ---- GATES ---- (each one is a checkbox shown in UI)
+  // RSI/BB "exhaustion" filters only apply when trend is NOT already confirmed -
+  // a confirmed trend (2-of-3 tools agreeing) is allowed to ride extended RSI/BB,
+  // which is exactly how strong trends look. Even the base case is relaxed since
+  // RSI 70-78 / 22-30 is normal during a healthy momentum entry, not exhaustion.
+  const g = {
+    // Long gates
+    lTrend:  E.bullStack || S.bull,
+    lMom:    W?(W.recBull||W.goldBull||W.os2||W.bullMom||priceUp10):(M?(M.bullDiv||M.bullFire||priceUp10):(Q?.bullFire||priceUp10)),
+    lRSI:    trendStrongL ? R.r14 < 90 : R.r14 < 78,
+    lBB:     trendStrongL ? true : !B?.atUpper,
+    lScore:  ls >= 5,
+    lLead:   ls > ss,
+    // Short gates
+    sTrend:  E.bearStack || S.bear,
+    sMom:    W?(W.recBear||W.goldBear||W.ob2||W.bearMom||priceDown10):(M?(M.bearDiv||M.bearFire||priceDown10):(Q?.bearFire||priceDown10)),
+    sRSI:    trendStrongS ? R.r14 > 10 : R.r14 > 22,
+    sBB:     trendStrongS ? true : !B?.atLower,
+    sScore:  ss >= 5,
+    sLead:   ss > ls,
+  };
+
+  const canL = g.lTrend && g.lMom && g.lRSI && g.lBB && g.lScore && g.lLead;
+  const canS = g.sTrend && g.sMom && g.sRSI && g.sBB && g.sScore && g.sLead;
+
+  if(canL) return {action:"OPEN_LONG", reason:lR.join("+"),strength:Math.min(Math.round(ls/2),6),ls,ss,meta,gates:g};
+  if(canS) return {action:"OPEN_SHORT",reason:sR.join("+"),strength:Math.min(Math.round(ss/2),6),ls,ss,meta,gates:g};
+  return {action:null,reason:`L:${ls.toFixed(1)} S:${ss.toFixed(1)}`,ls,ss,meta,gates:g};
+}
+
+// ---- TP/SL (ATR-based, leverage-aware) ----
+function calcTPSL(dir,price,atrVal,riskPct,lev,tpTargetPct) {
+  const slD=atrVal>0
+    ? Math.max(atrVal*2.0, price*(riskPct/lev/100))
+    : price*(riskPct/lev/100);
+  // TP is a wide ceiling expressed as leveraged P&L %, not a tight ATR ratio -
+  // this lets the progressive trailing SL do the real profit-taking work,
+  // while TP just caps the position if price runs further than the trailing ladder.
+  const tpD=(tpTargetPct/100/lev)*price;
+  if(dir==="LONG") return {sl:price-slD,tp:price+tpD,slD,tpD};
+  return {sl:price+slD,tp:price-tpD,slD,tpD};
+}
+
+// ---- Candle generator (trending) ----
+const BASES={"BTC/USDT":67000,"ETH/USDT":3500,"SOL/USDT":175,"BNB/USDT":600,"XRP/USDT":0.52};
+const VOLS= {"BTC/USDT":280,  "ETH/USDT":20,  "SOL/USDT":2.0,"BNB/USDT":3.2,"XRP/USDT":0.005};
+function genCandles(base,n,vol) {
+  let p=base, trend=0.001, tl=0;
+  return Array.from({length:n},()=>{
+    tl++;
+    if(tl>15+Math.random()*30){ trend=(Math.random()-0.48)*0.003; tl=0; }
+    const drift=p*trend, noise=(Math.random()-0.5)*vol*0.9;
+    const o=p, c=Math.max(p+drift+noise, p*0.985);
+    const h=Math.max(o,c)+Math.random()*vol*0.3;
+    const l=Math.min(o,c)-Math.random()*vol*0.3;
+    p=c;
+    return {open:o,high:h,low:l,close:c,time:Date.now()};
+  });
+}
+
+// ---- Binance ----
+const BN_REST="https://api.binance.com/api/v3";
+const BN_WS="wss://stream.binance.com:9443/ws";
+const toSym=p=>p.replace("/","").toLowerCase();
+const TF_MAP={"1m":"1m","5m":"5m","15m":"15m","30m":"30m","1h":"1h","4h":"4h"};
+async function fetchKlines(sym,interval,limit=260){
+  const r=await fetch(`${BN_REST}/klines?symbol=${sym.toUpperCase()}&interval=${interval}&limit=${limit}`);
+  if(!r.ok) throw new Error("HTTP "+r.status);
+  return (await r.json()).map(k=>({open:parseFloat(k[1]),high:parseFloat(k[2]),low:parseFloat(k[3]),close:parseFloat(k[4]),time:k[0]}));
+}
+
+// ---- UI helpers ----
+function Spark({data,color,w=120,h=42,zero=false}){
+  if(!data||data.length<2) return <svg width={w} height={h}/>;
+  const mn=Math.min(...data),mx=Math.max(...data),r=mx-mn||1;
+  const px=i=>(i/(data.length-1))*w, py=v=>h-4-((v-mn)/r)*(h-8);
+  const pts=data.map((v,i)=>`${px(i)},${py(v)}`).join(" ");
+  return (
+    <svg width={w} height={h} style={{overflow:"visible",display:"block"}}>
+      {zero&&mn<0&&mx>0&&<line x1={0} y1={py(0)} x2={w} y2={py(0)} stroke={C.dim} strokeWidth={0.8} strokeDasharray="3,2"/>}
+      <polyline points={pts} fill="none" stroke={color} strokeWidth={1.8} strokeLinejoin="round" strokeLinecap="round"/>
+      <circle cx={px(data.length-1)} cy={py(data[data.length-1])} r={2.5} fill={color}/>
+    </svg>
+  );
+}
+
+function MomBars({series,w=120,h=42}){
+  if(!series||!series.length) return <svg width={w} height={h}/>;
+  const sl=series.slice(-22),mx=Math.max(...sl.map(Math.abs),0.01),mid=h/2;
+  return (
+    <svg width={w} height={h} style={{overflow:"visible",display:"block"}}>
+      <line x1={0} y1={mid} x2={w} y2={mid} stroke={C.dim} strokeWidth={0.7}/>
+      {sl.map((v,i)=>{
+        const bh=Math.max(Math.abs(v/mx)*(mid-2),1), pos=v>=0;
+        const col=pos?(v>(sl[i-1]??0)?C.green:"#009944"):(v<(sl[i-1]??0)?C.red:"#991133");
+        return <rect key={i} x={i*5.4+0.5} y={pos?mid-bh:mid} width={4.5} height={bh} fill={col} rx={1}/>;
+      })}
+    </svg>
+  );
+}
+
+function SliderRow({label,value,min,max,step=1,onChange,color,fmt,unit=""}){
+  const col=color||C.green;
+  const pct=((value-min)/(max-min))*100;
+  return (
+    <div style={{marginBottom:10}}>
+      <div style={{display:"flex",justifyContent:"space-between",marginBottom:3}}>
+        <span style={{fontSize:10,color:C.muted}}>{label}</span>
+        <span style={{fontSize:11,fontWeight:700,color:col}}>{fmt?fmt(value):value}{unit}</span>
+      </div>
+      <div style={{position:"relative",height:20,display:"flex",alignItems:"center"}}>
+        <div style={{position:"absolute",width:"100%",height:3,background:C.border,borderRadius:2}}/>
+        <div style={{position:"absolute",width:`${pct}%`,height:3,background:col,borderRadius:2}}/>
+        <div style={{position:"absolute",left:`calc(${pct}% - 7px)`,width:14,height:14,borderRadius:"50%",background:col,border:"2px solid #060A0E",pointerEvents:"none"}}/>
+        <input type="range" min={min} max={max} step={step} value={value}
+          onChange={e=>onChange(Number(e.target.value))}
+          style={{position:"relative",width:"100%",opacity:0,cursor:"pointer",height:20,zIndex:2,margin:0}}/>
+      </div>
+    </div>
+  );
+}
+
+function ToggleSwitch({label,sub,active,color,onToggle}){
+  return (
+    <div onClick={onToggle} style={{display:"flex",alignItems:"center",justifyContent:"space-between",
+      background:active?`${color}12`:"transparent",border:`1px solid ${active?color:C.border}`,
+      borderRadius:7,padding:"8px 12px",marginBottom:7,cursor:"pointer"}}>
+      <div>
+        <div style={{fontSize:12,color:active?color:C.muted,fontWeight:600}}>{label}</div>
+        {sub&&<div style={{fontSize:9,color:C.dim,marginTop:1}}>{sub}</div>}
+      </div>
+      <div style={{width:34,height:18,borderRadius:9,background:active?color:C.border,position:"relative",flexShrink:0}}>
+        <div style={{position:"absolute",top:2,left:active?16:2,width:14,height:14,borderRadius:"50%",background:"white",transition:"left .18s"}}/>
+      </div>
+    </div>
+  );
+}
+
+function Tag({t,c,sm}){
+  return <span style={{fontSize:sm?9:10,padding:"2px 6px",borderRadius:3,background:`${c}18`,color:c,border:`1px solid ${c}44`,whiteSpace:"nowrap"}}>{t}</span>;
+}
+
+function Dot({color,pulse}){
+  return <span style={{display:"inline-block",width:8,height:8,borderRadius:"50%",background:color,
+    boxShadow:pulse?`0 0 8px ${color}`:"none",animation:pulse?"pdot 1.4s infinite":"none",flexShrink:0}}/>;
+}
+
+function GateRow({label,ok}){
+  return (
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+      <span style={{fontSize:10,color:C.muted}}>{label}</span>
+      <span style={{fontSize:11,fontWeight:700,color:ok?C.green:C.red}}>{ok?"OK":"--"}</span>
+    </div>
+  );
+}
+
+// ---- Multi-timeframe trend detection ----
+// Uses EMA stack + SuperTrend direction to classify a timeframe as UP/DOWN/NEUTRAL
+function trendFromCandles(candles) {
+  if(!candles||candles.length<60) return {trend:"...",conf:0};
+  const cl=candles.map(c=>c.close), hi=candles.map(c=>c.high), lo=candles.map(c=>c.low);
+  const E=calcEMA(cl), S=calcST(hi,lo,cl);
+  if(!E||!S) return {trend:"...",conf:0};
+  let up=0, down=0;
+  if(E.bullStack) up++; if(E.bearStack) down++;
+  if(S.bull) up++; if(S.bear) down++;
+  if(E.slope21>0.01) up++; else if(E.slope21<-0.01) down++;
+  if(up>down) return {trend:"UP",conf:up};
+  if(down>up) return {trend:"DOWN",conf:down};
+  return {trend:"FLAT",conf:0};
+}
+
+// ---- Constants ----
+const PAIRS=["BTC/USDT","ETH/USDT","SOL/USDT","BNB/USDT","XRP/USDT"];
+const TFS=["1m","5m","15m","30m","1h","4h"];
+const INIT=10000;
+
+// ================================================================
+// MAIN APP
+// ================================================================
+function App(){
+  const [pair,setPair]           = useState("BTC/USDT");
+  const [tf,setTf]               = useState("1h");
+  const [running,setRunning]     = useState(false);
+  const [indic,setIndic]         = useState({waveTrend:true,marketCipherB:true});
+  const [leverage,setLeverage]   = useState(5);
+  const [capitalPct,setCapitalPct] = useState(20);
+  const [riskPct,setRiskPct]     = useState(2);
+  const [tpTargetPct,setTpTargetPct] = useState(50);
+  const [useBinance,setUseBinance] = useState(false);
+  const [bnConn,setBnConn]       = useState(false);
+  const [bnStatus,setBnStatus]   = useState("OFF");
+  const [priceDir,setPriceDir]   = useState(0);
+  const [tick,setTick]           = useState(0);
+
+  const candlesRef  = useRef({});
+  const priceRef    = useRef({});
+  const prevPRef    = useRef({});
+  const posRef      = useRef(null);
+  const equityRef   = useRef(INIT);
+  const wsRefs      = useRef([]);
+  const simRef      = useRef(null);
+  const coolRef     = useRef({});
+  const trailRef    = useRef({});
+  const mtfRef      = useRef({});      // { "15m":[candles], "30m":[...], "1h":[...], "4h":[...] }
+  const mtfPollRef  = useRef(null);
+  const mtfBiasRef  = useRef({up:0,down:0});
+
+  const [pos,setPos]       = useState(null);
+  const [equity,setEquity] = useState(INIT);
+  const [stats,setStats]   = useState({wins:0,losses:0,pnl:0,trades:0});
+  const [trades,setTrades] = useState([]);
+  const [log,setLog]       = useState([]);
+  const [sig,setSig]       = useState({action:null,ls:0,ss:0,reason:"",meta:null,gates:null});
+  const [mtfTrends,setMtfTrends] = useState({});  // { "15m":{trend,conf}, ... }
+
+  const SR = useRef({pair,tf,indic,leverage,capitalPct,riskPct,tpTargetPct});
+  useEffect(()=>{ SR.current={pair,tf,indic,leverage,capitalPct,riskPct,tpTargetPct}; },[pair,tf,indic,leverage,capitalPct,riskPct,tpTargetPct]);
+
+  const addLog = useCallback((msg,type="info")=>{
+    const ts=new Date().toLocaleTimeString("bg-BG");
+    setLog(prev=>[{msg,type,ts},...prev].slice(0,150));
+  },[]);
+
+  // Init candles
+  useEffect(()=>{
+    PAIRS.forEach(p=>{
+      if(!candlesRef.current[p]?.length){
+        candlesRef.current[p]=genCandles(BASES[p],260,VOLS[p]);
+        priceRef.current[p]=candlesRef.current[p][candlesRef.current[p].length-1].close;
+        prevPRef.current[p]=priceRef.current[p];
+      }
+    });
+    setTick(t=>t+1);
+  },[]);
+
+  // Simulated price tick (1s)
+  useEffect(()=>{
+    if(useBinance) return;
+    clearInterval(simRef.current);
+    PAIRS.forEach(p=>{
+      if(!candlesRef.current[p]?.length){
+        candlesRef.current[p]=genCandles(BASES[p],260,VOLS[p]);
+        priceRef.current[p]=candlesRef.current[p][candlesRef.current[p].length-1].close;
+        prevPRef.current[p]=priceRef.current[p];
+      }
+    });
+    simRef.current=setInterval(()=>{
+      const cp=SR.current.pair;
+      PAIRS.forEach(p=>{
+        const arr=candlesRef.current[p]; if(!arr||!arr.length) return;
+        const last=arr[arr.length-1];
+        const vol=VOLS[p];
+        const recentDrift=arr.length>8?(arr[arr.length-1].close-arr[arr.length-9].close)*0.006:0;
+        const chg=recentDrift+(Math.random()-0.485)*vol*0.26;
+        const nc=Math.max(last.close+chg, last.close*0.985);
+        arr[arr.length-1]={...last,close:nc,high:Math.max(last.high,nc),low:Math.min(last.low,nc)};
+        const prev=prevPRef.current[p]??nc;
+        prevPRef.current[p]=priceRef.current[p]??nc;
+        priceRef.current[p]=nc;
+        if(p===cp) setPriceDir(nc>prev?1:nc<prev?-1:0);
+        if(Math.random()<0.022){
+          arr.push({open:nc,high:nc,low:nc,close:nc,time:Date.now()});
+          if(arr.length>350) arr.shift();
+        }
+      });
+      setTick(t=>t+1);
+    },1000);
+    return ()=>clearInterval(simRef.current);
+  },[useBinance]);
+
+  // Binance WS — with auto-reconnect on close, error and screen wake-up
+  const reconnectRef = useRef(null);
+  const wsActiveRef  = useRef(false);
+  const lastMsgRef   = useRef(Date.now());   // tracks last WS message time
+  const heartbeatRef = useRef(null);
+
+  useEffect(()=>{
+    if(!useBinance){
+      wsActiveRef.current=false;
+      clearTimeout(reconnectRef.current);
+      wsRefs.current.forEach(w=>{try{w.close();}catch{}});
+      wsRefs.current=[];
+      setBnConn(false); setBnStatus("OFF");
+      return;
+    }
+
+    wsActiveRef.current=true;
+    const sym=toSym(pair), interval=TF_MAP[tf]||"1h";
+
+    // Core connect function — called initially and on every reconnect attempt
+    function connect(){
+      if(!wsActiveRef.current) return;
+      clearTimeout(reconnectRef.current);
+      wsRefs.current.forEach(w=>{try{w.close();}catch{}});
+      wsRefs.current=[];
+      setBnConn(false); setBnStatus("Connecting...");
+
+      // Load REST klines fresh on each reconnect so candles are up to date
+      fetchKlines(sym,interval,260)
+        .then(data=>{
+          candlesRef.current[pair]=data;
+          priceRef.current[pair]=data[data.length-1].close;
+          prevPRef.current[pair]=priceRef.current[pair];
+          addLog("Binance: "+data.length+" candles loaded","info");
+          setTick(t=>t+1);
+        })
+        .catch(e=>addLog("REST error: "+e.message,"warn"));
+
+      const wT=new WebSocket(`${BN_WS}/${sym}@aggTrade`);
+
+      wT.onopen=()=>{
+        if(!wsActiveRef.current){ wT.close(); return; }
+        setBnConn(true); setBnStatus("Live");
+        addLog("WS connected: "+pair,"info");
+        lastMsgRef.current=Date.now();
+        // Heartbeat: if no message for 15s, force reconnect
+        clearInterval(heartbeatRef.current);
+        heartbeatRef.current=setInterval(()=>{
+          if(!wsActiveRef.current){ clearInterval(heartbeatRef.current); return; }
+          const silent=Date.now()-lastMsgRef.current>15000;
+          const ws=wsRefs.current[0];
+          const alive=ws&&ws.readyState===WebSocket.OPEN;
+          if(silent&&alive){
+            addLog("No data for 15s — reconnecting...","warn");
+            connect();
+          }
+        },5000);
+      };
+
+      // Schedule reconnect on any disconnect
+      const scheduleReconnect=(reason)=>{
+        setBnConn(false); setBnStatus("Reconnecting...");
+        addLog("WS "+reason+" - reconnecting in 3s...","warn");
+        if(wsActiveRef.current)
+          reconnectRef.current=setTimeout(connect, 3000);
+      };
+
+      wT.onclose=()=>scheduleReconnect("closed");
+      wT.onerror=()=>scheduleReconnect("error");
+
+      wT.onmessage=e=>{
+        try{
+          const price=parseFloat(JSON.parse(e.data).p);
+          if(!price||isNaN(price)) return;
+          lastMsgRef.current=Date.now();   // heartbeat timestamp
+          const prev=prevPRef.current[pair]??price;
+          setPriceDir(price>prev?1:price<prev?-1:0);
+          prevPRef.current[pair]=priceRef.current[pair]??price;
+          priceRef.current[pair]=price;
+          const arr=candlesRef.current[pair];
+          if(arr&&arr.length) arr[arr.length-1]={...arr[arr.length-1],close:price,high:Math.max(arr[arr.length-1].high,price),low:Math.min(arr[arr.length-1].low,price)};
+          setTick(t=>t+1);
+        }catch{}
+      };
+
+      const wK=new WebSocket(`${BN_WS}/${sym}@kline_${interval}`);
+      wK.onmessage=e=>{
+        try{
+          const {k}=JSON.parse(e.data);
+          const c={open:parseFloat(k.o),high:parseFloat(k.h),low:parseFloat(k.l),close:parseFloat(k.c),time:k.t};
+          const arr=candlesRef.current[pair]; if(!arr||!arr.length) return;
+          if(k.t===arr[arr.length-1].time) arr[arr.length-1]=c;
+          else if(k.x){ arr.push(c); if(arr.length>350) arr.shift(); }
+        }catch{}
+      };
+
+      wsRefs.current=[wT,wK];
+    }
+
+    connect();
+
+    // Reconnect when tab becomes visible again (screen unlock / tab switch back)
+    const onVisible=()=>{
+      if(document.hidden) return;
+      // If WS is gone after screen lock, reconnect immediately
+      const ws=wsRefs.current[0];
+      const dead=!ws||ws.readyState===WebSocket.CLOSED||ws.readyState===WebSocket.CLOSING;
+      if(dead && wsActiveRef.current){
+        addLog("Screen wake-up detected - reconnecting...","info");
+        connect();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+
+    return ()=>{
+      wsActiveRef.current=false;
+      clearTimeout(reconnectRef.current);
+      clearInterval(heartbeatRef.current);
+      wsRefs.current.forEach(w=>{try{w.close();}catch{}});
+      wsRefs.current=[];
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  },[useBinance,pair,tf]);
+
+  // ---- Multi-timeframe trend fetch (15m/30m/1h/4h) - Binance only ----
+  useEffect(()=>{
+    clearInterval(mtfPollRef.current);
+    if(!useBinance){ mtfRef.current={}; setMtfTrends({}); mtfBiasRef.current={up:0,down:0}; return; }
+    const MTF_LIST=["15m","30m","1h","4h"];
+    const sym=toSym(pair);
+    const loadAll=async()=>{
+      const next={};
+      for(const tff of MTF_LIST){
+        try{
+          const data=await fetchKlines(sym,TF_MAP[tff],150);
+          mtfRef.current[tff]=data;
+          next[tff]=trendFromCandles(data);
+        }catch(e){
+          next[tff]={trend:"ERR",conf:0};
+        }
+      }
+      setMtfTrends({...next});
+      const up=Object.values(next).filter(v=>v.trend==="UP").length;
+      const down=Object.values(next).filter(v=>v.trend==="DOWN").length;
+      mtfBiasRef.current={up,down};
+    };
+    loadAll();
+    addLog("Multi-timeframe analysis started: 15m/30m/1h/4h","info");
+    mtfPollRef.current=setInterval(loadAll,30000); // refresh every 30s
+    return ()=>clearInterval(mtfPollRef.current);
+  },[useBinance,pair]);
+
+  // Indicator recalc + floating PnL (1s)
+  useEffect(()=>{
+    const id=setInterval(()=>{
+      const arr=candlesRef.current[pair];
+      if(!arr||arr.length<65) return;
+      const cl=arr.map(c=>c.close), hi=arr.map(c=>c.high), lo=arr.map(c=>c.low);
+      const s=computeSignal(hi,lo,cl,SR.current.indic,posRef.current,mtfBiasRef.current);
+      setSig(s);
+      const p=posRef.current;
+      if(p){
+        const curP=priceRef.current[p.pair]??p.entryPrice;
+        const raw=p.dir==="LONG"?(curP-p.entryPrice)*p.qty:(p.entryPrice-curP)*p.qty;
+        const pnl=raw*p.leverage, pct=(raw/p.entryPrice)*100*p.leverage;
+        posRef.current={...p,currentPrice:curP,pnl,pnlPct:pct};
+        setPos({...posRef.current});
+      }
+      setTick(t=>t+1);
+    },1000);
+    return ()=>clearInterval(id);
+  },[pair]);
+
+  // close trade helper
+  function closeTrade(op,exitP,pnl,pct,reason){
+    const win=pnl>=0;
+    const newEq=equityRef.current+op.margin+pnl;
+    equityRef.current=newEq;
+    posRef.current=null;
+    delete trailRef.current[op.pair];
+    if(!win) coolRef.current[op.pair]=Date.now()+90000;
+    setTrades(prev=>[{
+      id:Date.now(),pair:op.pair,dir:op.dir,
+      entry:op.entryPrice,exit:exitP,
+      qty:op.qty,margin:op.margin,lev:op.leverage,
+      pnl,pnlPct:pct,
+      time:new Date().toLocaleTimeString("bg-BG"),reason
+    },...prev].slice(0,100));
+    setPos(null);
+    setEquity(newEq);
+    setStats(prev=>({
+      wins:prev.wins+(win?1:0),
+      losses:prev.losses+(win?0:1),
+      pnl:prev.pnl+pnl,
+      trades:prev.trades+1
+    }));
+    addLog((win?"[OK]":"[LOSS]")+" "+op.dir+" "+op.pair+" @ "+exitP.toFixed(4)+" | PnL:"+(pnl>=0?"+":"")+pnl.toFixed(2)+"$ ("+pct.toFixed(2)+"%) | "+reason, win?"success":"warn");
+  }
+
+  // Bot loop (2s)
+  const botRef=useRef(null);
+  useEffect(()=>{
+    if(!running){ clearInterval(botRef.current); return; }
+    addLog("bot1 started - High Win Rate Strategy","success");
+    botRef.current=setInterval(()=>{
+      const {pair:p,indic:ai,leverage:lev,capitalPct:cp,riskPct:rp,tpTargetPct:tpt}=SR.current;
+      const arr=candlesRef.current[p];
+      if(!arr||arr.length<65){ addLog("Waiting for candles: "+( arr?.length??0)+"/65","info"); return; }
+      const cl=arr.map(c=>c.close), hi=arr.map(c=>c.high), lo=arr.map(c=>c.low);
+      const price=priceRef.current[p]??cl[cl.length-1];
+      const openP=posRef.current, eq=equityRef.current;
+
+      // SL + TP check. TP is a wide ceiling (configurable %) so it does not cut
+      // the progressive trailing SL short; trailing SL remains the primary
+      // profit-taking mechanism, TP only fires if price runs further/faster
+      // than the trailing ladder can keep up with.
+      if(openP){
+        const hitSL=openP.dir==="LONG"?price<=openP.sl:price>=openP.sl;
+        const hitTP=openP.tp!=null&&(openP.dir==="LONG"?price>=openP.tp:price<=openP.tp);
+        if(hitSL||hitTP){
+          const raw=openP.dir==="LONG"?(price-openP.entryPrice)*openP.qty:(openP.entryPrice-price)*openP.qty;
+          const isProfit=raw>=0;
+          const reason=hitTP?"Take Profit hit":(isProfit?"Trailing SL hit (profit locked)":"SL hit");
+          closeTrade(openP,price,raw*openP.leverage,(raw/openP.entryPrice)*100*openP.leverage,reason);
+          return;
+        }
+        // Trailing SL + trailing TP - both move together, in real time, every
+        // time a new +10% pnl milestone is crossed:
+        //   - SL locks in profit behind price (2%, 10%, 20%, 30%, ...)
+        //   - TP extends further ahead of price, always tpTargetPct% beyond
+        //     the just-locked SL level, so profit-taking never caps the
+        //     trade prematurely while price keeps trending favorably.
+        const rawMove = openP.dir==="LONG"?price-openP.entryPrice:openP.entryPrice-price;
+        const pnlPctNow = (rawMove/openP.entryPrice)*100*openP.leverage;
+        const milestone = Math.floor(pnlPctNow/10); // 1 at +10%, 2 at +20%, ...
+        const lastMilestone = trailRef.current[openP.pair]??0;
+        if(milestone>=1 && milestone>lastMilestone){
+          trailRef.current[openP.pair]=milestone;
+          const lockedPnlPct = milestone===1 ? 2 : 10*(milestone-1); // 2%,10%,20%,30%,...
+          const tpPnlPct = lockedPnlPct + tpt; // TP always runway-% ahead of locked SL
+          const slPriceMove = (lockedPnlPct/100/openP.leverage)*openP.entryPrice;
+          const tpPriceMove = (tpPnlPct/100/openP.leverage)*openP.entryPrice;
+          const newSL = openP.dir==="LONG" ? openP.entryPrice+slPriceMove : openP.entryPrice-slPriceMove;
+          const newTP = openP.dir==="LONG" ? openP.entryPrice+tpPriceMove : openP.entryPrice-tpPriceMove;
+          const slImproves = openP.dir==="LONG" ? newSL>openP.sl : newSL<openP.sl;
+          const tpImproves = openP.dir==="LONG" ? (openP.tp==null||newTP>openP.tp) : (openP.tp==null||newTP<openP.tp);
+          if(slImproves||tpImproves){
+            posRef.current={...posRef.current,sl:slImproves?newSL:openP.sl,tp:tpImproves?newTP:openP.tp};
+            setPos({...posRef.current});
+            addLog("Trailed: SL locked +"+lockedPnlPct+"% @ "+newSL.toFixed(4)+" | TP extended to +"+tpPnlPct+"% @ "+newTP.toFixed(4)+" (position at +"+pnlPctNow.toFixed(1)+"%)","info");
+          }
+        }
+      }
+
+      const s=computeSignal(hi,lo,cl,ai,openP,mtfBiasRef.current);
+
+      // Indicator close
+      if(openP&&s.action==="CLOSE"){
+        const raw=openP.dir==="LONG"?(price-openP.entryPrice)*openP.qty:(openP.entryPrice-price)*openP.qty;
+        closeTrade(openP,price,raw*openP.leverage,(raw/openP.entryPrice)*100*openP.leverage,s.reason);
+        return;
+      }
+
+      // Cooldown
+      if(Date.now()<(coolRef.current[p]??0)) return;
+
+      // Open position
+      if(!openP&&(s.action==="OPEN_LONG"||s.action==="OPEN_SHORT")){
+        const margin=eq*(cp/100);
+        if(margin<5){ addLog("Insufficient capital","warn"); return; }
+        const dir=s.action==="OPEN_LONG"?"LONG":"SHORT";
+        const atrD=calcATR(hi,lo,cl);
+        const notional=margin*lev, qty=notional/price;
+        const {sl,tp}=calcTPSL(dir,price,atrD?.atr??0,rp,lev,tpt);
+        const liqP=dir==="LONG"?price*(1-0.9/lev):price*(1+0.9/lev);
+        const newPos={
+          dir,pair:p,entryPrice:price,qty,margin,leverage:lev,notional,
+          sl,tp,origSL:sl,liqPrice:liqP,
+          pnl:0,pnlPct:0,currentPrice:price,
+          time:new Date().toLocaleTimeString("bg-BG"),
+          reason:s.reason,strength:s.strength??0
+        };
+        posRef.current=newPos;
+        equityRef.current=eq-margin;
+        setPos(newPos);
+        setEquity(equityRef.current);
+        addLog((dir==="LONG"?"[LONG]":"[SHORT]")+" "+p+" @ "+price.toFixed(4)+" | SL:"+sl.toFixed(4)+" TP:"+tp.toFixed(4)+" | "+lev+"x | "+s.reason,"success");
+      }
+    },2000);
+    return ()=>clearInterval(botRef.current);
+  },[running,addLog]);
+
+  // ---- Derived ----
+  const livePrice  = priceRef.current[pair]??BASES[pair];
+  const floatPnl   = pos?.pnl??0;
+  const totalEq    = equity+(pos?pos.margin+floatPnl:0);
+  const totalPnl   = totalEq-INIT;
+  const totalPct   = (totalPnl/INIT)*100;
+  const winRate    = stats.trades>0?(stats.wins/stats.trades*100).toFixed(1):null;
+  const levColor   = leverage<=3?C.green:leverage<=10?C.amber:leverage<=25?C.orange:C.red;
+  const riskColor  = riskPct<=1.5?C.green:riskPct<=4?C.amber:C.red;
+  const sigColor   = sig.action==="OPEN_LONG"?C.green:sig.action==="OPEN_SHORT"?C.red:sig.action==="CLOSE"?C.amber:C.muted;
+  const posColor   = pos?.dir==="LONG"?C.green:pos?.dir==="SHORT"?C.red:C.muted;
+  const pDirColor  = priceDir===1?C.green:priceDir===-1?C.red:C.text;
+  const f4=v=>v!=null?v.toFixed(4):"--";
+  const f2=v=>v!=null?v.toFixed(2):"--";
+  const I=sig.meta;
+  const G=sig.gates;
+
+  const toggleIndic=k=>setIndic(prev=>{
+    const n={...prev,[k]:!prev[k]};
+    return(!n.waveTrend&&!n.marketCipherB)?prev:n;
+  });
+
+  // ================================================================
+  // RENDER
+  // ================================================================
+  return (
+    <div style={{fontFamily:"'JetBrains Mono','Fira Code',monospace",background:C.bg,minHeight:"100vh",color:C.text,padding:12,boxSizing:"border-box"}}>
+      <style>{`
+        @keyframes pdot{0%,100%{opacity:1}50%{opacity:.15}}
+        @keyframes fG{0%{background:#00E67628}100%{background:transparent}}
+        @keyframes fR{0%{background:#FF174428}100%{background:transparent}}
+        input[type=range]{-webkit-appearance:none;appearance:none;background:transparent;}
+        ::-webkit-scrollbar{width:3px}::-webkit-scrollbar-track{background:${C.bg}}::-webkit-scrollbar-thumb{background:${C.border};border-radius:2px}
+        .pu{animation:fG .5s ease-out}.pd{animation:fR .5s ease-out}
+      `}</style>
+
+      {/* HEADER */}
+      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",borderBottom:`1px solid ${C.border}`,paddingBottom:9,marginBottom:10}}>
+        <div style={{display:"flex",alignItems:"center",gap:7}}>
+          <Dot color={running?C.green:C.muted} pulse={running}/>
+          <span style={{color:C.cyan,fontSize:14,fontWeight:800,letterSpacing:2}}>BOT1</span>
+          <span style={{fontSize:10,fontWeight:700,color:levColor,border:`1px solid ${levColor}55`,borderRadius:3,padding:"1px 6px"}}>{leverage}x</span>
+          <button onClick={()=>setUseBinance(v=>!v)} style={{
+            background:useBinance?`${C.cyan}15`:"transparent",
+            border:`1px solid ${useBinance?C.cyan:C.border}`,
+            color:useBinance?C.cyan:C.muted,
+            borderRadius:4,padding:"2px 8px",fontSize:9,cursor:"pointer",fontFamily:"inherit",
+            display:"flex",alignItems:"center",gap:4
+          }}>
+            <Dot color={useBinance&&bnConn?C.green:useBinance?C.amber:C.dim} pulse={useBinance&&bnConn}/>
+            Binance {useBinance?"("+(bnConn?"LIVE":bnStatus)+")":"OFF"}
+          </button>
+        </div>
+        <div style={{display:"flex",gap:7,alignItems:"center"}}>
+          <div style={{background:C.panel,border:`1px solid ${totalPnl>=0?C.green:C.red}55`,borderRadius:5,padding:"3px 10px"}}>
+            <span style={{fontSize:10,color:C.muted}}>P&L </span>
+            <span style={{fontSize:12,fontWeight:800,color:totalPnl>=0?C.green:C.red}}>
+              {totalPnl>=0?"+":""}{f2(totalPnl)}$ ({totalPct.toFixed(2)}%)
+            </span>
+          </div>
+          <button onClick={()=>setRunning(r=>!r)} style={{
+            background:running?`${C.red}18`:`${C.green}18`,
+            border:`1px solid ${running?C.red:C.green}`,
+            color:running?C.red:C.green,
+            borderRadius:5,padding:"5px 14px",fontSize:12,cursor:"pointer",fontFamily:"inherit",fontWeight:800
+          }}>{running?"STOP":"START"}</button>
+        </div>
+      </div>
+
+      {/* STATS ROW */}
+      <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:7,marginBottom:10}}>
+
+        {/* Equity */}
+        <div style={{background:C.panel,border:`1px solid ${C.blue}44`,borderRadius:7,padding:"8px 11px"}}>
+          <div style={{fontSize:9,color:C.muted,marginBottom:2}}>EQUITY</div>
+          <div style={{fontSize:16,fontWeight:800,color:C.blue}}>{f2(totalEq)}$</div>
+          <div style={{fontSize:9,color:C.dim}}>Start: {INIT}$</div>
+        </div>
+
+        {/* P&L */}
+        <div style={{background:C.panel,border:`1px solid ${totalPnl>=0?C.green:C.red}44`,borderRadius:7,padding:"8px 11px",boxShadow:Math.abs(totalPnl)>200?`0 0 14px ${totalPnl>=0?C.green:C.red}33`:"none"}}>
+          <div style={{fontSize:9,color:C.muted,marginBottom:2}}>TOTAL P&L</div>
+          <div style={{fontSize:16,fontWeight:800,color:totalPnl>=0?C.green:C.red}}>{totalPnl>=0?"+":""}{f2(totalPnl)}$</div>
+          <div style={{fontSize:9,color:C.dim}}>{totalPct>=0?"+":""}{totalPct.toFixed(2)}%</div>
+        </div>
+
+        {/* Win Rate */}
+        <div style={{background:C.panel,border:`1px solid ${winRate&&parseFloat(winRate)>=70?C.green:C.amber}44`,borderRadius:7,padding:"8px 11px"}}>
+          <div style={{fontSize:9,color:C.muted,marginBottom:2}}>WIN RATE</div>
+          <div style={{fontSize:16,fontWeight:800,color:winRate&&parseFloat(winRate)>=70?C.green:winRate&&parseFloat(winRate)>=50?C.amber:C.red}}>
+            {winRate?winRate+"%":"--"}
+          </div>
+          <div style={{display:"flex",gap:8,marginTop:2}}>
+            <span style={{fontSize:9,color:C.green}}>{stats.wins}W</span>
+            <span style={{fontSize:9,color:C.red}}>{stats.losses}L</span>
+            <span style={{fontSize:9,color:C.muted}}>{stats.trades} total</span>
+          </div>
+        </div>
+
+        {/* Realized P&L */}
+        <div style={{background:C.panel,border:`1px solid ${stats.pnl>=0?C.green:C.red}44`,borderRadius:7,padding:"8px 11px"}}>
+          <div style={{fontSize:9,color:C.muted,marginBottom:2}}>REALIZED P&L</div>
+          <div style={{fontSize:16,fontWeight:800,color:stats.pnl>=0?C.green:C.red}}>{stats.pnl>=0?"+":""}{f2(stats.pnl)}$</div>
+          <div style={{fontSize:9,color:C.dim}}>Closed trades</div>
+        </div>
+      </div>
+
+      {/* OPEN POSITION */}
+      {pos?(
+        <div style={{background:C.panel2,border:`2px solid ${posColor}`,borderRadius:9,padding:"12px 14px",marginBottom:10,boxShadow:`0 0 18px ${posColor}22`,position:"relative",overflow:"hidden"}}>
+          <div style={{position:"absolute",inset:0,background:`${posColor}06`,pointerEvents:"none"}}/>
+          <div style={{display:"flex",alignItems:"center",gap:9,marginBottom:9}}>
+            <span style={{fontSize:20,fontWeight:900,color:posColor}}>{pos.dir==="LONG"?"LONG":"SHORT"} {pos.dir==="LONG"?"^":"v"}</span>
+            <Tag t={pos.pair} c={C.blue}/>
+            <Tag t={pos.leverage+"x"} c={levColor}/>
+            <Dot color={C.green} pulse/>
+            <span style={{fontSize:9,color:C.muted}}>{pos.time} | {pos.reason}</span>
+            {trailRef.current[pos.pair]>0&&<Tag t={"SL locked +"+(trailRef.current[pos.pair]===1?2:10*(trailRef.current[pos.pair]-1))+"% pnl"} c={C.teal} sm/>}
+            {trailRef.current[pos.pair]>0&&<Tag t={"TP extended +"+((trailRef.current[pos.pair]===1?2:10*(trailRef.current[pos.pair]-1))+tpTargetPct)+"% pnl"} c={C.green} sm/>}
+          </div>
+          <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:"6px 10px",marginBottom:9}}>
+            {[
+              {l:"ENTRY PRICE",    v:f4(pos.entryPrice)+" USDT", c:C.text, big:true},
+              {l:"CURRENT PRICE",  v:f4(pos.currentPrice)+" USDT",c:posColor,big:true},
+              {l:"NEXT TRAIL STEP",v:f4((()=>{
+                const m=trailRef.current[pos.pair]??0;
+                const nextMilestone=m+1;
+                const nextTargetPnl=nextMilestone===1?2:10*(nextMilestone-1);
+                const priceMove=(nextTargetPnl/100/pos.leverage)*pos.entryPrice;
+                return pos.dir==="LONG"?pos.entryPrice+priceMove:pos.entryPrice-priceMove;
+              })())+" USDT", c:C.cyan,big:true},
+              {l:"TAKE PROFIT (trailing)",v:f4(pos.tp)+" USDT",  c:C.green,big:true},
+              {l:"STOP LOSS",      v:f4(pos.sl)+" USDT",         c:C.red,  big:true},
+              {l:"MARGIN",         v:f2(pos.margin)+"$",          c:C.blue},
+              {l:"NOTIONAL",       v:f2(pos.notional)+"$",        c:C.purple},
+              {l:"QTY",            v:pos.qty.toFixed(6),           c:C.muted},
+              {l:"LIQ PRICE",      v:f4(pos.liqPrice),            c:C.orange},
+            ].map(({l,v,c,big})=>(
+              <div key={l} style={{background:`${C.bg}99`,borderRadius:4,padding:"6px 9px",border:`1px solid ${C.border}`}}>
+                <div style={{fontSize:9,color:C.dim,marginBottom:1}}>{l}</div>
+                <div style={{fontSize:big?13:11,fontWeight:700,color:c}}>{v}</div>
+              </div>
+            ))}
+          </div>
+          {/* Live P&L */}
+          <div style={{padding:"7px 11px",borderRadius:5,background:`${pos.pnl>=0?C.green:C.red}12`,border:`1px solid ${pos.pnl>=0?C.green:C.red}44`,display:"flex",alignItems:"center",gap:14,marginBottom:7}}>
+            <span style={{fontSize:9,color:C.muted}}>Live P&L (with leverage)</span>
+            <span style={{fontSize:22,fontWeight:900,color:pos.pnl>=0?C.green:C.red}}>{pos.pnl>=0?"+":""}{f2(pos.pnl)}$</span>
+            <span style={{fontSize:15,fontWeight:700,color:pos.pnl>=0?C.green:C.red}}>({pos.pnlPct>=0?"+":""}{pos.pnlPct.toFixed(2)}%)</span>
+          </div>
+          {/* Trailing milestone ladder - shows progress toward next 10% step */}
+          {(()=>{
+            const m=trailRef.current[pos.pair]??0;
+            const nextMilestone=m+1;
+            const nextThresholdPnl=nextMilestone*10;
+            const curPnl=Math.max(pos.pnlPct,0);
+            const prevThreshold=m*10;
+            const span=nextThresholdPnl-prevThreshold||10;
+            const prog=Math.min(Math.max((curPnl-prevThreshold)/span,0),1);
+            const lockedPnl=m===0?0:(m===1?2:10*(m-1));
+            return (
+              <div>
+                <div style={{display:"flex",justifyContent:"space-between",marginBottom:3}}>
+                  <span style={{fontSize:9,color:C.teal}}>SL locked: +{lockedPnl}% pnl</span>
+                  <span style={{fontSize:9,color:C.muted}}>Next trail step: +{nextThresholdPnl}% pnl ({(prog*100).toFixed(0)}%)</span>
+                  <span style={{fontSize:9,color:C.cyan}}>Then: SL+{nextMilestone===1?2:10*(nextMilestone-1)}% / TP+{(nextMilestone===1?2:10*(nextMilestone-1))+tpTargetPct}%</span>
+                </div>
+                <div style={{height:5,background:C.border,borderRadius:3,overflow:"hidden"}}>
+                  <div style={{width:`${prog*100}%`,height:"100%",background:`linear-gradient(90deg,${C.red},${C.amber},${C.teal})`,transition:"width .6s"}}/>
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+      ):(
+        <div style={{background:C.panel,border:`1px dashed ${C.border}`,borderRadius:8,padding:"11px 14px",marginBottom:10,textAlign:"center",color:C.muted,fontSize:12}}>
+          {running?"Waiting for signal (all gates must be OK)...":"Press START to activate the bot"}
+        </div>
+      )}
+
+      {/* MAIN GRID */}
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
+
+        {/* LEFT COLUMN */}
+        <div style={{display:"flex",flexDirection:"column",gap:10}}>
+
+          {/* Pair + TF */}
+          <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:7,padding:12}}>
+            <div style={{fontSize:9,color:C.muted,marginBottom:7,letterSpacing:1}}>PAIR / TIMEFRAME</div>
+            <div style={{display:"flex",gap:5,flexWrap:"wrap",marginBottom:8}}>
+              {PAIRS.map(p=>(
+                <button key={p} onClick={()=>setPair(p)} style={{
+                  background:pair===p?`${C.blue}20`:"transparent",
+                  border:`1px solid ${pair===p?C.blue:C.border}`,
+                  color:pair===p?C.blue:C.muted,
+                  borderRadius:4,padding:"3px 8px",fontSize:11,cursor:"pointer",fontFamily:"inherit"
+                }}>{p.replace("/USDT","")}</button>
+              ))}
+            </div>
+            <div style={{display:"flex",gap:5}}>
+              {TFS.map(t=>(
+                <button key={t} onClick={()=>setTf(t)} style={{
+                  background:tf===t?`${C.purple}20`:"transparent",
+                  border:`1px solid ${tf===t?C.purple:C.border}`,
+                  color:tf===t?C.purple:C.muted,
+                  borderRadius:4,padding:"3px 7px",fontSize:10,cursor:"pointer",fontFamily:"inherit",flex:1
+                }}>{t}</button>
+              ))}
+            </div>
+          </div>
+
+          {/* Live price */}
+          <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:7,padding:12}}>
+            <div style={{display:"flex",alignItems:"center",gap:7,marginBottom:4}}>
+              <span style={{fontSize:9,color:C.muted,letterSpacing:1}}>{useBinance?"BINANCE LIVE":"SIMULATED"}</span>
+              <Tag t={useBinance?(bnConn?"LIVE":"LOADING"):"SIM"} c={useBinance?(bnConn?C.green:C.amber):C.purple} sm/>
+            </div>
+            <div className={priceDir===1?"pu":priceDir===-1?"pd":""} style={{fontSize:28,fontWeight:800,color:pDirColor,transition:"color .2s"}}>
+              {livePrice.toLocaleString("en-US",{minimumFractionDigits:livePrice>10?2:5})}
+              <span style={{fontSize:12,color:C.muted,marginLeft:6}}>USDT</span>
+              <span style={{fontSize:13,marginLeft:4,color:pDirColor}}>{priceDir===1?"^":priceDir===-1?"v":""}</span>
+            </div>
+            <div style={{fontSize:10,color:C.muted,marginTop:3}}>{pair} / {tf} / {leverage}x</div>
+          </div>
+
+          {/* MULTI-TIMEFRAME TREND */}
+          <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:7,padding:12}}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+              <span style={{fontSize:9,color:C.cyan,letterSpacing:1,fontWeight:700}}>MULTI-TIMEFRAME TREND</span>
+              {useBinance && <span style={{fontSize:8,color:C.dim}}>refresh: 30s</span>}
+            </div>
+            {!useBinance ? (
+              <div style={{fontSize:10,color:C.muted,textAlign:"center",padding:"8px 0"}}>
+                Enable Binance Live to analyze real timeframes
+              </div>
+            ) : (
+              <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:6}}>
+                {["15m","30m","1h","4h"].map(tff=>{
+                  const t=mtfTrends[tff];
+                  const trend=t?.trend??"...";
+                  const col=trend==="UP"?C.green:trend==="DOWN"?C.red:trend==="FLAT"?C.amber:C.muted;
+                  return (
+                    <div key={tff} style={{background:`${col}10`,border:`1px solid ${col}44`,borderRadius:5,padding:"7px 4px",textAlign:"center"}}>
+                      <div style={{fontSize:9,color:C.muted,marginBottom:3}}>{tff}</div>
+                      <div style={{fontSize:12,fontWeight:800,color:col}}>
+                        {trend==="UP"?"^ UP":trend==="DOWN"?"v DOWN":trend==="FLAT"?"- FLAT":"..."}
+                      </div>
+                      <div style={{fontSize:8,color:C.dim,marginTop:2}}>conf {t?.conf??0}/3</div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {useBinance && (
+              <div style={{marginTop:8,paddingTop:7,borderTop:`1px solid ${C.border}`,display:"flex",justifyContent:"space-between"}}>
+                <span style={{fontSize:9,color:C.muted}}>Bias used in scoring:</span>
+                <span style={{fontSize:9,fontWeight:700}}>
+                  <span style={{color:C.green}}>{mtfBiasRef.current.up} UP</span>
+                  {" / "}
+                  <span style={{color:C.red}}>{mtfBiasRef.current.down} DOWN</span>
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* RISK SETTINGS */}
+          <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:7,padding:12}}>
+            <div style={{fontSize:9,color:C.amber,marginBottom:11,letterSpacing:1,fontWeight:700}}>RISK MANAGEMENT</div>
+
+            {/* Leverage */}
+            <div style={{marginBottom:12}}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}>
+                <span style={{fontSize:10,color:C.muted}}>LEVERAGE</span>
+                <div style={{display:"flex",gap:3}}>
+                  {[1,3,5,10,20,50].map(v=>(
+                    <button key={v} onClick={()=>setLeverage(v)} style={{
+                      background:leverage===v?`${levColor}22`:"transparent",
+                      border:`1px solid ${leverage===v?levColor:C.border}`,
+                      color:leverage===v?levColor:C.muted,
+                      borderRadius:3,padding:"2px 6px",fontSize:10,cursor:"pointer",fontFamily:"inherit",fontWeight:leverage===v?700:400
+                    }}>{v}x</button>
+                  ))}
+                </div>
+              </div>
+              <SliderRow value={leverage} min={1} max={50} onChange={setLeverage} color={levColor} fmt={v=>v+"x"} label=""/>
+              <div style={{display:"flex",justifyContent:"space-between",marginTop:-4}}>
+                <span style={{fontSize:9,color:levColor}}>
+                  {leverage<=3?"Low risk":leverage<=10?"Moderate":leverage<=25?"High":"EXTREME"}
+                </span>
+                <span style={{fontSize:9,color:C.dim}}>Liq at ~{((1/leverage)*100*0.9).toFixed(1)}% move</span>
+              </div>
+            </div>
+
+            {/* Capital % */}
+            <SliderRow label="% CAPITAL PER TRADE" value={capitalPct} min={5} max={100} step={5} onChange={setCapitalPct} color={C.blue} unit="%"/>
+            <div style={{fontSize:9,color:C.dim,marginTop:-7,marginBottom:10}}>
+              Margin: ~{(equity*capitalPct/100).toFixed(2)}$ / Notional: ~{(equity*capitalPct/100*leverage).toFixed(2)}$
+            </div>
+
+            {/* Risk % */}
+            <SliderRow label="% RISK PER TRADE (initial SL)" value={riskPct} min={0.5} max={10} step={0.5} onChange={setRiskPct} color={riskColor} unit="%"/>
+
+            {/* Take Profit Runway % */}
+            <SliderRow label="TP RUNWAY % (ahead of locked SL)" value={tpTargetPct} min={10} max={100} step={5} onChange={setTpTargetPct} color={C.green} unit="%"/>
+
+            <div style={{marginTop:6,padding:"7px 10px",background:C.bg,border:`1px solid ${C.border}`,borderRadius:5}}>
+              <div style={{fontSize:9,color:C.muted,marginBottom:4,fontWeight:700}}>EXIT MECHANISM - BOTH TRAIL TOGETHER</div>
+              <div style={{display:"flex",gap:14,flexWrap:"wrap"}}>
+                <div><div style={{fontSize:8,color:C.dim}}>Initial SL</div><div style={{fontSize:11,fontWeight:700,color:C.red}}>2.0x ATR</div></div>
+                <div><div style={{fontSize:8,color:C.dim}}>Trailing SL</div><div style={{fontSize:11,fontWeight:700,color:C.teal}}>+10%-&gt;+2%, +20%-&gt;+10%, ...</div></div>
+                <div><div style={{fontSize:8,color:C.dim}}>Trailing TP</div><div style={{fontSize:11,fontWeight:700,color:C.green}}>always SL+{tpTargetPct}% ahead</div></div>
+                <div><div style={{fontSize:8,color:C.dim}}>Max loss</div><div style={{fontSize:11,fontWeight:700,color:C.amber}}>{(equity*capitalPct/100*riskPct/100).toFixed(2)}$</div></div>
+              </div>
+            </div>
+          </div>
+
+          {/* Indicators */}
+          <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:7,padding:12}}>
+            <div style={{fontSize:9,color:C.muted,marginBottom:8,letterSpacing:1}}>INDICATORS</div>
+            <ToggleSwitch label="Wave Trend Strategy" sub="LazyBear (10,21) - Gold Signal from OS/OB zone" active={indic.waveTrend} color={C.purple} onToggle={()=>toggleIndic("waveTrend")}/>
+            <ToggleSwitch label="Market Cipher B" sub="WeloTrades - Divergences + Squeeze + MFI" active={indic.marketCipherB} color={C.amber} onToggle={()=>toggleIndic("marketCipherB")}/>
+            <div style={{marginTop:6,padding:"7px 10px",background:C.bg,border:`1px solid ${C.border}`,borderRadius:5}}>
+              <div style={{fontSize:9,color:C.teal,marginBottom:4,fontWeight:700}}>ALWAYS ON:</div>
+              {["EMA Stack (21/55/200)","SuperTrend (10,3)","RSI(14)","ATR(14)","Bollinger (20,2)","VWAP (80 bars)","Squeeze Mom (20)"].map(n=>(
+                <div key={n} style={{fontSize:9,color:C.muted,marginBottom:2}}>OK {n}</div>
+              ))}
+            </div>
+          </div>
+
+          {/* Live signal */}
+          <div style={{background:C.panel,border:`2px solid ${sigColor}55`,borderRadius:7,padding:12}}>
+            <div style={{fontSize:9,color:C.muted,marginBottom:5,letterSpacing:1}}>SIGNAL (1s)</div>
+            <div style={{display:"flex",alignItems:"center",gap:9,marginBottom:6}}>
+              <span style={{fontSize:20,fontWeight:900,color:sigColor}}>
+                {sig.action==="OPEN_LONG"?"^ LONG":sig.action==="OPEN_SHORT"?"v SHORT":sig.action==="CLOSE"?"X CLOSE":"-- WAIT"}
+              </span>
+              {sig.strength>0&&sig.action&&sig.action.startsWith("OPEN")&&(
+                <div style={{display:"flex",gap:2,alignItems:"flex-end"}}>
+                  {[0,1,2,3,4,5].map(i=>(
+                    <div key={i} style={{width:5,height:5+i*3,background:i<sig.strength?sigColor:C.border,borderRadius:1}}/>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div style={{display:"flex",gap:5,flexWrap:"wrap"}}>
+              <Tag t={"L:"+sig.ls.toFixed(1)} c={C.green} sm/>
+              <Tag t={"S:"+sig.ss.toFixed(1)} c={C.red} sm/>
+              {sig.reason&&<Tag t={sig.reason} c={C.muted} sm/>}
+            </div>
+          </div>
+        </div>
+
+        {/* RIGHT COLUMN */}
+        <div style={{display:"flex",flexDirection:"column",gap:10}}>
+
+          {/* Entry Gates */}
+          <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:7,padding:12}}>
+            <div style={{fontSize:9,color:C.cyan,marginBottom:8,letterSpacing:1,fontWeight:700}}>ENTRY GATES (all OK = trade)</div>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+              <div>
+                <div style={{fontSize:9,color:C.green,marginBottom:5,fontWeight:700}}>LONG GATES</div>
+                <GateRow label="Trend (EMA/ST)" ok={G?.lTrend}/>
+                <GateRow label="Momentum/Price^" ok={G?.lMom}/>
+                <GateRow label="RSI ok (dynamic)" ok={G?.lRSI}/>
+                <GateRow label="BB not at top" ok={G?.lBB}/>
+                <GateRow label="Score >= 5" ok={G?.lScore}/>
+                <GateRow label="Long > Short" ok={G?.lLead}/>
+              </div>
+              <div>
+                <div style={{fontSize:9,color:C.red,marginBottom:5,fontWeight:700}}>SHORT GATES</div>
+                <GateRow label="Trend (EMA/ST)" ok={G?.sTrend}/>
+                <GateRow label="Momentum/Pricev" ok={G?.sMom}/>
+                <GateRow label="RSI ok (dynamic)" ok={G?.sRSI}/>
+                <GateRow label="BB not at bottom" ok={G?.sBB}/>
+                <GateRow label="Score >= 5" ok={G?.sScore}/>
+                <GateRow label="Short > Long" ok={G?.sLead}/>
+              </div>
+            </div>
+          </div>
+
+          {/* Indicator values */}
+          <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:7,padding:12}}>
+            <div style={{fontSize:9,color:C.cyan,marginBottom:8,letterSpacing:1,fontWeight:700}}>INDICATOR VALUES</div>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"0 10px"}}>
+              <div>
+                {I?.E&&<>
+                  <div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                    <span style={{fontSize:10,color:C.muted}}>EMA Stack</span>
+                    <span style={{fontSize:10,fontWeight:700,color:I.E.bullStack?C.green:C.red}}>{I.E.bullStack?"Bull":"Bear"}</span>
+                  </div>
+                  <div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                    <span style={{fontSize:10,color:C.muted}}>E200</span>
+                    <span style={{fontSize:10,fontWeight:700,color:I.E.aboveE200?C.green:I.E.aboveE200===false?C.red:C.muted}}>{I.E.aboveE200===null?"N/A":I.E.aboveE200?"Above":"Below"}</span>
+                  </div>
+                </>}
+                {I?.S&&<div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                  <span style={{fontSize:10,color:C.muted}}>SuperTrend</span>
+                  <span style={{fontSize:10,fontWeight:700,color:I.S.bull?C.green:C.red}}>{I.S.bull?"Bull"+(I.S.flipUp?" FLIP":""):"Bear"+(I.S.flipDown?" FLIP":"")}</span>
+                </div>}
+                {I?.V&&<div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                  <span style={{fontSize:10,color:C.muted}}>VWAP</span>
+                  <span style={{fontSize:10,fontWeight:700,color:I.V.bull?C.green:C.red}}>{I.V.pct.toFixed(2)}%</span>
+                </div>}
+                {I?.W&&<>
+                  <div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                    <span style={{fontSize:10,color:C.muted}}>WT1/WT2</span>
+                    <span style={{fontSize:10,fontWeight:700,color:I.W.bullMom?C.green:C.red}}>{I.W.wt1.toFixed(1)}/{I.W.wt2.toFixed(1)}</span>
+                  </div>
+                  <div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                    <span style={{fontSize:10,color:C.muted}}>WT Signal</span>
+                    <span style={{fontSize:10,fontWeight:700,color:I.W.goldBull||I.W.freshBull||I.W.recBull?C.green:I.W.goldBear||I.W.freshBear||I.W.recBear?C.red:C.muted}}>
+                      {I.W.goldBull?"Gold^":I.W.goldBear?"Goldv":I.W.freshBull?"Fresh^":I.W.freshBear?"Freshv":I.W.recBull?"Rec^":I.W.recBear?"Recv":"--"}
+                    </span>
+                  </div>
+                  <div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                    <span style={{fontSize:10,color:C.muted}}>WT Zone</span>
+                    <span style={{fontSize:10,fontWeight:700,color:I.W.os?C.green:I.W.ob?C.red:C.muted}}>{I.W.os2?"VOS":I.W.os?"OS":I.W.ob2?"VOB":I.W.ob?"OB":"Neutral"}</span>
+                  </div>
+                </>}
+              </div>
+              <div>
+                {I?.R&&<>
+                  <div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                    <span style={{fontSize:10,color:C.muted}}>RSI(14)</span>
+                    <span style={{fontSize:10,fontWeight:700,color:I.R.os?C.green:I.R.ob?C.red:C.text}}>{I.R.r14.toFixed(1)}</span>
+                  </div>
+                  <div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                    <span style={{fontSize:10,color:C.muted}}>RSI Dir</span>
+                    <span style={{fontSize:10,fontWeight:700,color:I.R.rising?C.green:C.red}}>{I.R.rising?"Rising":"Falling"}</span>
+                  </div>
+                </>}
+                {I?.B&&<>
+                  <div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                    <span style={{fontSize:10,color:C.muted}}>BB Width</span>
+                    <span style={{fontSize:10,fontWeight:700,color:I.B.squeezed?C.amber:C.text}}>{I.B.bw.toFixed(2)}%</span>
+                  </div>
+                  <div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                    <span style={{fontSize:10,color:C.muted}}>BB %B</span>
+                    <span style={{fontSize:10,fontWeight:700,color:I.B.atLower?C.green:I.B.atUpper?C.red:C.muted}}>{(I.B.pctB*100).toFixed(0)}%</span>
+                  </div>
+                </>}
+                {I?.A&&<>
+                  <div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                    <span style={{fontSize:10,color:C.muted}}>ATR</span>
+                    <span style={{fontSize:10,fontWeight:700,color:C.text}}>{f4(I.A.atr)}</span>
+                  </div>
+                  <div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                    <span style={{fontSize:10,color:C.muted}}>ATR%</span>
+                    <span style={{fontSize:10,fontWeight:700,color:I.A.pct<0.3?C.red:C.green}}>{I.A.pct.toFixed(3)}%</span>
+                  </div>
+                </>}
+                {I?.M&&<>
+                  <div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                    <span style={{fontSize:10,color:C.muted}}>MFI</span>
+                    <span style={{fontSize:10,fontWeight:700,color:I.M.mfi>0?C.green:C.red}}>{(I.M.mfi*100).toFixed(1)}%</span>
+                  </div>
+                  <div style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}22`}}>
+                    <span style={{fontSize:10,color:C.muted}}>Squeeze</span>
+                    <span style={{fontSize:10,fontWeight:700,color:I.M.sqzOn?C.red:I.M.bullFire||I.M.bearFire?C.cyan:C.green}}>
+                      {I.M.sqzOn?"ON":I.M.bullFire?"FIRE^":I.M.bearFire?"FIREv":"OFF"}
+                    </span>
+                  </div>
+                </>}
+              </div>
+            </div>
+            {I?.W&&(
+              <div style={{display:"flex",gap:8,marginTop:8,paddingTop:7,borderTop:`1px solid ${C.border}`}}>
+                <div><div style={{fontSize:8,color:C.purple,marginBottom:2}}>WaveTrend</div><Spark data={I.W.wt1s} color={C.purple} zero/></div>
+                {I?.M&&<div><div style={{fontSize:8,color:C.amber,marginBottom:2}}>Momentum</div><MomBars series={I.M.momS}/></div>}
+              </div>
+            )}
+          </div>
+
+          {/* Trade history */}
+          <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:7,padding:12,flex:1}}>
+            <div style={{display:"flex",justifyContent:"space-between",marginBottom:7}}>
+              <span style={{fontSize:9,color:C.muted,letterSpacing:1}}>TRADE HISTORY</span>
+              <span style={{fontSize:9,color:C.dim}}>{stats.trades} trades / WR: {winRate?winRate+"%":"--"}</span>
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"46px 36px 36px 58px 58px 1fr",gap:4,marginBottom:4}}>
+              {["Time","Pair","Dir","Entry","Exit","P&L"].map(h=>(
+                <span key={h} style={{fontSize:9,color:C.dim}}>{h}</span>
+              ))}
+            </div>
+            <div style={{maxHeight:240,overflowY:"auto"}}>
+              {trades.length===0&&(
+                <div style={{padding:"20px 0",textAlign:"center",color:C.muted,fontSize:11}}>
+                  Waiting for high-quality signal...
+                </div>
+              )}
+              {trades.map(t=>(
+                <div key={t.id} style={{display:"grid",gridTemplateColumns:"46px 36px 36px 58px 58px 1fr",gap:4,padding:"4px 0",borderBottom:`1px solid ${C.border}33`,alignItems:"center"}}>
+                  <span style={{fontSize:9,color:C.muted}}>{t.time}</span>
+                  <span style={{fontSize:9,color:C.blue}}>{t.pair.replace("/USDT","")}</span>
+                  <span style={{fontSize:10,fontWeight:700,color:t.dir==="LONG"?C.green:C.red}}>{t.dir==="LONG"?"L":"S"}</span>
+                  <span style={{fontSize:9,color:C.muted}}>{t.entry.toFixed(4)}</span>
+                  <span style={{fontSize:9}}>{t.exit.toFixed(4)}</span>
+                  <div>
+                    <div style={{fontSize:10,fontWeight:700,color:t.pnl>=0?C.green:C.red}}>{t.pnl>=0?"+":""}{t.pnl.toFixed(2)}$</div>
+                    <div style={{fontSize:8,color:C.dim}}>{t.pnlPct.toFixed(1)}% {t.lev}x</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* LOG */}
+      <div style={{marginTop:9,background:"#030608",border:`1px solid ${C.border}`,borderRadius:7,padding:10}}>
+        <div style={{fontSize:9,color:C.muted,marginBottom:4,letterSpacing:1}}>BOT LOG</div>
+        <div style={{maxHeight:100,overflowY:"auto",fontSize:10,lineHeight:1.9}}>
+          {log.length===0&&<span style={{color:C.muted}}>Ready. Press START.</span>}
+          {log.map((e,i)=>(
+            <div key={i} style={{color:e.type==="success"?C.green:e.type==="warn"?C.amber:C.text}}>
+              <span style={{color:C.dim,marginRight:6}}>{e.ts}</span>{e.msg}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(<App />);
+</script>
+</body>
+</html>
